@@ -47,6 +47,17 @@ bool outcome_unknown(std::string_view sqlstate)
     return sqlstate.empty() || sqlstate.starts_with("08") || sqlstate.starts_with("57P0");
 }
 
+// The server's refusal of the batch for its traffic, not for the body: a
+// deadlock, a serialization failure, a lock not granted in time (lock_timeout
+// or NOWAIT — the body's own setting included: another session holds what it
+// waits for). The batch is one transaction, nothing of it was written, and a
+// repeat may pass (NotifySubscriber::Failure) — for a body that does not COMMIT
+// itself: one that does keeps what it committed, and the repeat runs it again.
+bool worth_repeat(std::string_view sqlstate)
+{
+    return sqlstate == "40P01" || sqlstate == "40001" || sqlstate == "55P03";
+}
+
 // notify.hold takes the row of the queue under its token, first in the batch:
 // the locks go "row, then the job", the order of notify.sweep, which closes the
 // row and then calls JobAbandon on the job. `done` first and the ack last took
@@ -482,6 +493,11 @@ void TaskScheduler::on_claimed(const NotifyRow& row, unsigned generation, const 
 // never have run. A loss past the transaction limit is transaction_timeout,
 // the body's own: fail_body(), as an error of the body.
 //
+// Rolled back for its traffic (a deadlock, a serialization failure, a lock not
+// granted in time): nothing was written, and the channel repeats the row —
+// give_back() as well. `fail` there disabled a one-shot job and cost a
+// periodic one its period for a conflict that was not the body's.
+//
 
 void TaskScheduler::run_body(const NotifyRow& row, const std::string& session,
                              const std::string& id, const std::string& type_code,
@@ -537,9 +553,13 @@ void TaskScheduler::run_body(const NotifyRow& row, const std::string& session,
                 delete_run(id, row.token);
                 return;
             }
+            if (worth_repeat(failure.sqlstate)) {
+                give_back(row, id, "rolled back: " + failure.error);
+                return;
+            }
             const bool timed_out = limit > milliseconds(0) && std::chrono::steady_clock::now() - sent >= limit;
             if (outcome_unknown(failure.sqlstate) && !timed_out) {
-                give_back(row, id, failure.error);
+                give_back(row, id, "outcome unknown: " + failure.error);
                 return;
             }
             fail_body(row, session, id, failure.error);
@@ -617,21 +637,26 @@ void TaskScheduler::fail_body(const NotifyRow& row, const std::string& session,
 // run: a periodic job lost its period, a one-shot one ended `disabled`. The
 // nack lost as well: the row returns by its lease.
 //
+// Rolled back for its traffic (worth_repeat): known not written, the nack
+// goes through at once and the row goes out again while the channel allows a
+// repeat (max_attempts, resend_enabled, expire); past that the database closes
+// it and calls on_abandon. @p reason says which of the two it is.
+//
 
-void TaskScheduler::give_back(const NotifyRow& row, const std::string& id, const std::string& error)
+void TaskScheduler::give_back(const NotifyRow& row, const std::string& id, const std::string& reason)
 {
-    logger_->warn("TaskScheduler: job {}: the connection went with its body, the row is given back: {}", id, error);
+    logger_->warn("TaskScheduler: job {}: the row is given back: {}", id, reason);
 
     delete_run(id, row.token);
 
     pool_->execute(fmt::format("SELECT notify.nack({}, {}, {})", row.id, row.token,
-                               pq_quote_literal("outcome unknown: " + error)),
+                               pq_quote_literal(reason)),
         [this, id](std::vector<PgResult> results) {
             if (!results.empty() && results.back().ok())
                 return;
             if (!results.empty() && std::string_view(results.back().sqlstate()) == "NT409") {
                 logger_->info("TaskScheduler: job {}: the row is closed or with another executor — "
-                              "the body was committed, or its lease ran out", id);
+                              "the batch was committed (if its outcome was unknown), or the lease ran out", id);
                 return;
             }
             logger_->warn("TaskScheduler: job {}: nack refused, the row returns by its lease: {}", id,

@@ -64,6 +64,10 @@ class Logger;
 //     the batch before the body.
 //   - a body that fails: notify.hold, `fail` + label, then notify.ack — a
 //     transaction of its own.
+//   - the batch rolled back by the server for its traffic (deadlock,
+//     serialization failure, lock not granted in time): nothing was written —
+//     notify.nack, and the row goes out again while the channel allows a
+//     repeat; past that the database closes it and calls on_abandon.
 //   - the connection lost with the batch: no `fail` — notify.nack, and the
 //     database, which knows whether it committed, gives the row out again or
 //     refuses (T1161). Lost past the transaction limit — transaction_timeout,
@@ -172,8 +176,9 @@ private:
                   const std::string& type_code, const std::string& body);
     void fail_body(const NotifyRow& row, const std::string& session, const std::string& id,
                    const std::string& error);
-    /// The connection went with the body: the row back to the database, which knows the outcome.
-    void give_back(const NotifyRow& row, const std::string& id, const std::string& error);
+    /// The connection went with the body, or the server rolled it back for its traffic
+    /// (worth_repeat): notify.nack with @p reason — the database repeats the row or closes it.
+    void give_back(const NotifyRow& row, const std::string& id, const std::string& reason);
     /// The statements that bound the body below the lease; empty without one.
     std::string body_limits() const;
     /// The bound of the whole transaction of a body (transaction_timeout); zero — none.
