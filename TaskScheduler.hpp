@@ -42,6 +42,12 @@ class Logger;
 //     the channel became `single` is the poller that runs a body twice.
 //   - Periodic jobs cycle: enabled → executed → enabled (with dateRun bump)
 //   - Disposable jobs: enabled → executed → completed
+//   - The batches built here (the poll, the offer, the claim, the body, the
+//     failure) check the answer of api.authorize and stop there when the
+//     session is refused. The transitions sent by BotSession::execute_action
+//     (execute, done, complete, cancel, abort) are its own batches. A refused
+//     session is logged once and checked again every minute; the jobs of its
+//     scope wait, the other scopes go on.
 //   - Failed jobs: executed → failed (error stored as object label)
 //   - Canceled jobs: executed → canceled → aborted
 //
@@ -58,10 +64,10 @@ class Logger;
 //   - NotifySubscriber takes a row → api.job_claim: `execute`, its own
 //     committed transaction, and the body (read there, never from the row)
 //   - notify.hold, the body, then `done` / `complete`, then notify.ack — one
-//     transaction. The hold takes the row first, the order of notify.sweep
-//     (T1163); the ack last: first, it deadlocks with another instance's
-//     api.job_due (measured, T1104). A stale token (NT409) on the hold stops
-//     the batch before the body.
+//     transaction. The hold takes the row first, the order of notify.sweep;
+//     the ack last: first, it deadlocks with another instance's api.job_due
+//     (measured). A stale token (NT409) on the hold stops the batch before the
+//     body.
 //   - a body that fails: notify.hold, `fail` + label, then notify.ack — a
 //     transaction of its own.
 //   - the batch rolled back by the server for its traffic (deadlock,
@@ -70,7 +76,7 @@ class Logger;
 //     repeat; past that the database closes it and calls on_abandon.
 //   - the connection lost with the batch: no `fail` — notify.nack, and the
 //     database, which knows whether it committed, gives the row out again or
-//     refuses (T1161). Lost past the transaction limit — transaction_timeout,
+//     refuses. Lost past the transaction limit — transaction_timeout,
 //     told by the pool as a loss too: `fail`, as a body's error.
 //   - the body is bounded below the channel's lease (statement_timeout, and
 //     transaction_timeout where the server has it). A held row is given to
@@ -130,6 +136,11 @@ private:
     // needs the session. Written by every tick of the path `single`; a scope the
     // bot has left stays until the restart — its rows are refused.
     std::unordered_map<std::string, std::string> scope_sessions_;
+
+    // A session api.authorize refused → when it is checked again. Nothing else
+    // is sent under it meanwhile.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> refused_;
+    static constexpr std::chrono::seconds kRefusedRecheck{60};
 
     milliseconds lease_{0};         // the channel's lease, as the last tick read it
     bool         mode_in_flight_{false};
@@ -205,7 +216,7 @@ private:
 
     // Orphan paths. Both are reached from enum_jobs for a job that is NOT in jobs_,
     // so the scope must travel in as an argument — there is no entry to read it back
-    // from, and asking anyway is what produced the permanent cancel loop of T192.
+    // from, and asking anyway produced an empty session and a permanent cancel loop.
     void do_cancel(const std::string& session, const std::string& id);
     void do_abort(const std::string& session, const std::string& id);
 
@@ -220,7 +231,7 @@ private:
                         PgRetry retry = PgRetry::never);
     /// True when an action statement came back and its second result is ok.
     ///
-    /// Until libapostol b7cc42d (09.09) this was the ONLY way a failed action could be
+    /// In older libapostol this was the ONLY way a failed action could be
     /// noticed: PgPool delivered a SQL error through the RESULT handler. Now it goes to
     /// on_exception when there is one — execute_action always passes one — and this
     /// check stays as the guard for a result that is not ok all the same. Taking
@@ -230,7 +241,7 @@ private:
 
     /// The database's own words for a failed statement batch. When the batch stopped at
     /// the first statement there is no second result, and the reason is in the first —
-    /// saying "no result" there would repeat the misdirection T217 was opened for.
+    /// saying "no result" there would point away from the real cause.
     static std::string result_error(const std::vector<PgResult>& results);
 
     void delete_job(const std::string& id);
@@ -240,6 +251,16 @@ private:
     bool in_progress(const std::string& id) const;
 
     void on_fatal(const std::string& error);
+
+    // Refused sessions. check_due: false while @p session waits for its next
+    // check (and books that check when it is due). on_refused: one line the first
+    // time. on_accepted: forgets it, with a line if it was refused.
+    bool check_due(const std::string& session);
+    void on_refused(const std::string& session, std::string_view error);
+    void on_accepted(const std::string& session);
+    /// 1-based position of @p session among the bot's sessions — named in the log
+    /// instead of the session code, which is a credential.
+    std::size_t session_no(const std::string& session) const;
 };
 
 } // namespace apostol

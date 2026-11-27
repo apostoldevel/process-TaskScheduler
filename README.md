@@ -17,6 +17,7 @@ Key characteristics:
 * Authenticates via OAuth2 `client_credentials` grant using `BotSession` — re-authenticates every 24 hours.
 * Supports two job types: **periodic** (cycles back to `enabled` after execution) and **disposable** (transitions to `completed`).
 * Handles error recovery: failed jobs are marked with the error message; the scheduler pauses for 10 seconds on fatal errors.
+* Checks the answer of `api.authorize` in the batches it builds (the poll, the offer, the claim, the job body, the failure): a session it refuses stops the batch before what follows it. The refusal is logged once and the session is checked again every minute; jobs of other scopes go on.
 
 ### Architecture
 
@@ -36,14 +37,14 @@ The process lifecycle (signal handling, crash recovery, PgPool setup, heartbeat 
 heartbeat (1s)
   └── BotSession::refresh_if_needed()
   └── if authenticated → check_jobs()
-        └── api.authorize(session)
+        └── api.authorize(session), checked (refused → SQLSTATE TS401)
         └── api.job('enabled') ORDER BY created
         └── enum_jobs():
               for each job:
                 enabled/aborted/failed → do_start(id)
                   └── api.execute_object_action(id, 'execute')
                   └── do_run(id, body_sql)
-                        └── api.authorize(session) + <body SQL>
+                        └── api.authorize(session), checked + <body SQL>
                         └── periodic.job  → do_done()  → action 'done'
                         └── disposable    → do_complete() → action 'complete'
                         └── on error      → do_fail()  → action 'fail' + set_object_label

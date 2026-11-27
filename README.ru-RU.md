@@ -17,6 +17,7 @@
 * Аутентифицируется через OAuth2 `client_credentials` с помощью `BotSession` — повторная аутентификация каждые 24 часа.
 * Поддерживает два типа задач: **периодические** (после выполнения возвращаются в состояние `enabled`) и **одноразовые** (переходят в состояние `completed`).
 * Обрабатывает ошибки: для неуспешных задач сохраняется сообщение об ошибке; при критических ошибках планировщик приостанавливается на 10 секунд.
+* Проверяет ответ `api.authorize` в пакетах, которые строит сам (опрос, предложение, захват, тело задачи, отказ задачи): отказанная сессия останавливает пакет до того, что идёт за проверкой. Отказ пишется в журнал один раз, сессия проверяется снова раз в минуту; задачи других областей продолжают работать.
 
 ### Архитектура
 
@@ -36,14 +37,14 @@ Application
 heartbeat (1 сек)
   └── BotSession::refresh_if_needed()
   └── если аутентифицирован → check_jobs()
-        └── api.authorize(session)
+        └── api.authorize(session), с проверкой (отказ → SQLSTATE TS401)
         └── api.job('enabled') ORDER BY created
         └── enum_jobs():
               для каждой задачи:
                 enabled/aborted/failed → do_start(id)
                   └── api.execute_object_action(id, 'execute')
                   └── do_run(id, body_sql)
-                        └── api.authorize(session) + <SQL-тело>
+                        └── api.authorize(session), с проверкой + <SQL-тело>
                         └── periodic.job  → do_done()  → action 'done'
                         └── одноразовая   → do_complete() → action 'complete'
                         └── при ошибке    → do_fail()  → action 'fail' + set_object_label
