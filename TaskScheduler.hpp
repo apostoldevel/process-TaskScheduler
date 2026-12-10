@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace apostol
@@ -162,6 +163,20 @@ private:
 
     std::unordered_map<std::string, Job> jobs_;
 
+    // Path `legacy`: a poll sent and not yet answered, and the jobs settled here
+    // since it was sent. The answer may be older than that, so it says nothing
+    // about them: neither an orphan nor a job to start. Held by the handlers of
+    // the poll's query, gone with them.
+    struct Poll
+    {
+        std::unordered_set<std::string> settled;
+    };
+    std::vector<std::weak_ptr<Poll>> polls_;
+
+    // Jobs whose `cancel` or `abort` is on its way: a poll leaves them alone until
+    // it is answered.
+    std::unordered_set<std::string> settling_;
+
     time_point   next_check_{};
     milliseconds check_interval_{1000};
 
@@ -173,7 +188,7 @@ private:
 
     // Path `legacy`.
     void poll_jobs();
-    void enum_jobs(const std::string& session, std::vector<PgResult> results);
+    void enum_jobs(const std::string& session, const Poll& poll, std::vector<PgResult> results);
 
     // Path `single`.
     void offer_jobs();
@@ -214,7 +229,8 @@ private:
     void do_complete(const std::string& id);
     void do_fail(const std::string& id, const std::string& error);
 
-    // Orphan paths. Both are reached from enum_jobs for a job that is NOT in jobs_,
+    // Orphan paths. Both are reached from enum_jobs for a job that is NOT in jobs_
+    // (do_abort for one that is, as well) and hold it in settling_ till the answer,
     // so the scope must travel in as an argument — there is no entry to read it back
     // from, and asking anyway produced an empty session and a permanent cancel loop.
     void do_cancel(const std::string& session, const std::string& id);
@@ -244,7 +260,11 @@ private:
     /// saying "no result" there would point away from the real cause.
     static std::string result_error(const std::vector<PgResult>& results);
 
+    /// No run and no orphan of this job here any more.
     void delete_job(const std::string& id);
+    /// Takes the job out of settling_ and tells every poll on its way: what it read
+    /// about this job may be stale.
+    void note_settled(const std::string& id);
     /// Path `single`: forgets the run under this row's token only — a later
     /// delivery of the same job may be running here by now.
     void delete_run(const std::string& id, std::int64_t row_token);

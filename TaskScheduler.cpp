@@ -248,6 +248,9 @@ void TaskScheduler::on_mode(std::vector<PgResult> results)
 
 void TaskScheduler::poll_jobs()
 {
+    // Answered, or dropped with the query.
+    std::erase_if(polls_, [](const std::weak_ptr<Poll>& entry) { return entry.expired(); });
+
     // One pass per scope. api.job answers within the authorized session's scope,
     // so asking once under the first session would leave every other scope's jobs
     // permanently unenumerated — which is what happened when this was ported from
@@ -261,9 +264,12 @@ void TaskScheduler::poll_jobs()
             "SELECT * FROM api.job('enabled') ORDER BY created",
             authorize_sql(session));
 
+        auto poll = std::make_shared<Poll>();
+        polls_.push_back(poll);
+
         pool_->execute(sql,
-            [this, session](std::vector<PgResult> results) {
-                enum_jobs(session, std::move(results));
+            [this, session, poll](std::vector<PgResult> results) {
+                enum_jobs(session, *poll, std::move(results));
             },
             [this, session](std::string_view error) {
                 if (refused({}, error)) {
@@ -283,8 +289,12 @@ void TaskScheduler::poll_jobs()
 //     - If not in_progress and state in (enabled, aborted, failed) → do_start
 //     - If in_progress and state == canceled → do_abort
 //
+// The answer is handled when it arrives, on a connection of its own: a run that
+// ended here meanwhile is still `executed` in it. Such a job waits for the next
+// poll — it is neither an orphan nor due.
+//
 
-void TaskScheduler::enum_jobs(const std::string& session, std::vector<PgResult> results)
+void TaskScheduler::enum_jobs(const std::string& session, const Poll& poll, std::vector<PgResult> results)
 {
     // results[0] = the authorize check (DO), results[1] = job list
     if (!action_ok(results))
@@ -311,6 +321,10 @@ void TaskScheduler::enum_jobs(const std::string& session, std::vector<PgResult> 
         std::string body      = res.value(r, col_body)      ? res.value(r, col_body)      : "";
 
         if (id.empty())
+            continue;
+
+        // Settled here after the poll was sent, or being settled now.
+        if (poll.settled.contains(id) || settling_.contains(id))
             continue;
 
         if (in_progress(id)) {
@@ -963,6 +977,9 @@ void TaskScheduler::do_cancel(const std::string& session, const std::string& id)
 {
     logger_->notice("TaskScheduler: canceling orphan job {}", id);
 
+    // Till the answer, or the next poll would cancel it once more.
+    settling_.insert(id);
+
     // The scope travels in from enum_jobs. It cannot be read back from jobs_ here:
     // this branch is reached precisely when the job is NOT tracked, so the map has
     // no entry and never will. Asking it returned an empty session, and BotSession
@@ -983,6 +1000,7 @@ void TaskScheduler::do_cancel(const std::string& session, const std::string& id)
             if (!action_ok(results)) {
                 logger_->error("TaskScheduler: cancel refused for {}: {}", id,
                                result_error(results));
+                note_settled(id);
                 on_fatal("cancel refused by the database");
                 return;
             }
@@ -1008,12 +1026,16 @@ void TaskScheduler::do_abort(const std::string& session, const std::string& id)
     // Remove from tracking immediately — canceled query results will be discarded
     delete_job(id);
 
+    // Till the abort is answered: a poll would find the job `canceled` again.
+    settling_.insert(id);
+
     // The scope comes from enum_jobs, not from jobs_: the entry has just been erased
     // one line above, so reading it back here would yield an empty session on every
     // abort — tracked or orphaned alike.
     // Fire-and-forget: do not trigger on_fatal if abort action fails
     bot_->execute_action(session, id, "abort",
         [this, id](std::vector<PgResult> results) {
+            note_settled(id);
             // Same contract as above: a refusal arrives as a non-ok result, not through
             // the handler. Fire-and-forget stays fire-and-forget — this is said, not
             // acted upon — but it is said with the database's own words rather than
@@ -1023,6 +1045,7 @@ void TaskScheduler::do_abort(const std::string& session, const std::string& id)
                               result_error(results));
         },
         [this, id](std::string_view error) {
+            note_settled(id);
             logger_->warn("TaskScheduler: abort action failed for {}: {}", id, error);
         });
 }
@@ -1071,12 +1094,28 @@ std::string TaskScheduler::result_error(const std::vector<PgResult>& results)
 void TaskScheduler::delete_job(const std::string& id)
 {
     jobs_.erase(id);
+    note_settled(id);
+}
+
+void TaskScheduler::note_settled(const std::string& id)
+{
+    settling_.erase(id);
+
+    std::erase_if(polls_, [&id](const std::weak_ptr<Poll>& entry) {
+        const auto poll = entry.lock();
+        if (!poll)
+            return true;
+        poll->settled.insert(id);
+        return false;
+    });
 }
 
 void TaskScheduler::delete_run(const std::string& id, std::int64_t row_token)
 {
-    if (const auto it = jobs_.find(id); it != jobs_.end() && it->second.row_token == row_token)
+    if (const auto it = jobs_.find(id); it != jobs_.end() && it->second.row_token == row_token) {
         jobs_.erase(it);
+        note_settled(id);
+    }
 }
 
 std::string TaskScheduler::job_session(const std::string& id) const
